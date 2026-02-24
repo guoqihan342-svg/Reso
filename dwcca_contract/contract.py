@@ -36,7 +36,6 @@ class BusinessValidation:
     issues: list[ValidationIssue]
 
 
-
 def _has_unknown_keys(obj: dict[str, Any], allowed: set[str]) -> bool:
     return any(k not in allowed for k in obj.keys())
 
@@ -45,7 +44,16 @@ def _is_int_number(v: Any) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
 
 
+def _ordered_issues(issues: list[ValidationIssue]) -> list[ValidationIssue]:
+    unique = {(i.block_reason, i.block_subtype): i for i in issues}
+    flattened = list(unique.values())
+    flattened.sort(key=lambda x: BLOCK_REASON_ORDER.index(x.block_reason))
+    return flattened
+
+
 def validate_business_request(body: dict[str, Any]) -> BusinessValidation:
+    """Business-layer syntax/enumeration checks (HTTP 200 + BLOCKED(SYNTAX) semantics)."""
+
     issues: list[ValidationIssue] = []
 
     if _has_unknown_keys(body, TOP_LEVEL_FIELDS):
@@ -77,17 +85,22 @@ def validate_business_request(body: dict[str, Any]) -> BusinessValidation:
     if len(attachments) > 10:
         issues.append(ValidationIssue("SYNTAX", "TOO_MANY_ATTACHMENTS"))
 
+    # duplicate check must happen before any asset service call in real service;
+    # here we enforce duplicate detection strictly in request validation.
     seen_asset_ids: set[str] = set()
     duplicate_hit = False
     for item in attachments:
         if not isinstance(item, dict):
             issues.append(ValidationIssue("SYNTAX", "BAD_REQUEST"))
             continue
+
         if _has_unknown_keys(item, ATTACHMENT_FIELDS):
             return BusinessValidation([ValidationIssue("SYNTAX", "UNKNOWN_FIELD")])
+
         a_type = item.get("type")
         if a_type not in ATTACHMENT_TYPES:
             issues.append(ValidationIssue("SYNTAX", "INVALID_ATTACHMENT_TYPE"))
+
         asset_id = item.get("asset_id")
         if not isinstance(asset_id, str):
             issues.append(ValidationIssue("SYNTAX", "BAD_REQUEST"))
@@ -96,6 +109,7 @@ def validate_business_request(body: dict[str, Any]) -> BusinessValidation:
             duplicate_hit = True
         else:
             seen_asset_ids.add(asset_id)
+
         size_bytes = item.get("size_bytes")
         if not _is_int_number(size_bytes) or size_bytes < 0:
             issues.append(ValidationIssue("SYNTAX", "BAD_REQUEST"))
@@ -133,20 +147,27 @@ def _validate_options(options: dict[str, Any], issues: list[ValidationIssue]) ->
 
     temperature = options.get("temperature")
     if temperature is not None:
-        if not isinstance(temperature, (int, float)) or isinstance(temperature, bool) or not (0.0 <= float(temperature) <= 2.0):
+        if (
+            not isinstance(temperature, (int, float))
+            or isinstance(temperature, bool)
+            or not (0.0 <= float(temperature) <= 2.0)
+        ):
             issues.append(ValidationIssue("SYNTAX", "BAD_REQUEST"))
 
     top_p = options.get("top_p")
     if top_p is not None:
-        if not isinstance(top_p, (int, float)) or isinstance(top_p, bool) or not (0.0 <= float(top_p) <= 1.0):
+        if (
+            not isinstance(top_p, (int, float))
+            or isinstance(top_p, bool)
+            or not (0.0 <= float(top_p) <= 1.0)
+        ):
             issues.append(ValidationIssue("SYNTAX", "BAD_REQUEST"))
 
 
-def _ordered_issues(issues: list[ValidationIssue]) -> list[ValidationIssue]:
-    unique = {(i.block_reason, i.block_subtype): i for i in issues}
-    flattened = list(unique.values())
-    flattened.sort(key=lambda x: BLOCK_REASON_ORDER.index(x.block_reason))
-    return flattened
+def _validate_citations(citations: list[dict[str, Any]]) -> None:
+    for c in citations:
+        if not isinstance(c, dict) or not isinstance(c.get("source"), str):
+            raise ValueError("citations element must include source:string")
 
 
 def build_response(
@@ -173,32 +194,77 @@ def build_response(
     if service_mode not in {"NORMAL", "DEGRADED"}:
         raise ValueError("invalid service_mode")
 
-    reasons = list(dict.fromkeys(block_reasons or []))
-    reasons = [r for r in BLOCK_REASON_ORDER if r in reasons]
-    dropped = []
-    if len(reasons) > 2:
-        dropped = reasons[2:]
-        reasons = reasons[:2]
+    if citations_info is not None and citations_info not in {
+        "filtered",
+        "truncated",
+        "filtered_truncated",
+        "full",
+    }:
+        raise ValueError("invalid citations_info")
 
-    if (not reasons) != (status in {"OK", "TRUNCATED"}):
+    incoming_reasons = list(dict.fromkeys(block_reasons or []))
+    for reason in incoming_reasons:
+        if reason not in BLOCK_REASON_SET:
+            raise ValueError("invalid block reason")
+
+    # R2 + R2b ordering/dropping by fixed priority.
+    ordered = [r for r in BLOCK_REASON_ORDER if r in incoming_reasons]
+    dropped = ordered[2:] if len(ordered) > 2 else []
+    reasons = ordered[:2]
+
+    # R11 (arbitration): BLOCKED wins over TRUNCATED if blocked signal exists.
+    if status == "TRUNCATED" and reasons:
+        status = "BLOCKED"
+
+    # R7 dual constraint.
+    if status == "BLOCKED" and not reasons:
+        raise ValueError("R7 violated")
+    if status in {"OK", "TRUNCATED"} and reasons:
         raise ValueError("R7 violated")
 
+    # R10/R3 handling.
     if status == "BLOCKED":
         text = ""
         citations = []
 
     if status == "TRUNCATED":
         if mode == "DRAFT":
+            # R4
             if not text.endswith("[TRUNCATED]"):
                 raise ValueError("R4 violated")
         else:
+            # R4b
             text = ""
             citations = []
 
     if status == "OK" and text == "" and empty_reason not in EMPTY_REASONS:
         raise ValueError("R5 violated")
 
-    request_id = str(uuid.uuid4())
+    # R8
+    if status == "BLOCKED" and "CAPACITY" in reasons and retry_after is None:
+        raise ValueError("R8 violated")
+
+    if status == "TRUNCATED" and termination_reason not in TERMINATION_REASONS:
+        raise ValueError("truncated requires termination_reason")
+
+    if retry_after is not None:
+        if retry_after < 0:
+            raise ValueError("invalid Retry-After")
+        # R9
+        if status == "TRUNCATED" and termination_reason == "TOKEN_LIMIT":
+            raise ValueError("R9 violated")
+
+    if status == "BLOCKED" and termination_reason is not None:
+        raise ValueError("blocked must not carry termination_reason")
+
+    if status == "BLOCKED" and exec_started is not None:
+        raise ValueError("blocked must not carry exec_started")
+
+    _validate_citations(citations)
+
+    request_id_obj = uuid.uuid4()
+    request_id = str(request_id_obj)
+
     body = {
         "tier": mode,
         "status": status,
@@ -222,21 +288,20 @@ def build_response(
         if not block_subtype:
             raise ValueError("blocked requires subtype")
         headers["X-Block-Subtype"] = block_subtype
+
     if status == "TRUNCATED":
-        if termination_reason not in TERMINATION_REASONS:
-            raise ValueError("truncated requires termination_reason")
-        headers["X-Termination-Reason"] = termination_reason
+        headers["X-Termination-Reason"] = termination_reason  # type: ignore[assignment]
+
     if status == "OK" and text == "":
         headers["X-Empty-Reason"] = empty_reason  # type: ignore[assignment]
 
     if retry_after is not None:
-        if status == "TRUNCATED" and termination_reason == "TOKEN_LIMIT":
-            raise ValueError("R9 violated")
         headers["Retry-After"] = str(retry_after)
 
     if dropped:
         headers["X-Block-Reasons-Dropped-List"] = ", ".join(dropped)
 
+    # full => omit header
     if citations_info and citations_info != "full":
         headers["X-Citations-Info"] = citations_info
 

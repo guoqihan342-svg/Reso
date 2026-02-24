@@ -52,6 +52,32 @@ class ContractTests(unittest.TestCase):
                 termination_reason="TOKEN_LIMIT",
             )
 
+    def test_r4b_publishable_truncated_forces_empty(self) -> None:
+        body, _ = build_response(
+            mode="PUBLISHABLE",
+            status="TRUNCATED",
+            trace_id="tr",
+            text="must be removed",
+            citations=[{"source": "x"}],
+            block_reasons=[],
+            termination_reason="TIMEOUT",
+            retry_after=1,
+        )
+        self.assertEqual(body["data"]["text"], "")
+        self.assertEqual(body["data"]["citations"], [])
+
+    def test_r8_blocked_capacity_requires_retry_after(self) -> None:
+        with self.assertRaises(ValueError):
+            build_response(
+                mode="DRAFT",
+                status="BLOCKED",
+                trace_id="tr",
+                text="",
+                citations=[],
+                block_reasons=["CAPACITY"],
+                block_subtype="SYSTEM_OVERLOAD",
+            )
+
     def test_r9_token_limit_cannot_carry_retry_after(self) -> None:
         with self.assertRaises(ValueError):
             build_response(
@@ -64,6 +90,33 @@ class ContractTests(unittest.TestCase):
                 termination_reason="TOKEN_LIMIT",
                 retry_after=1,
             )
+
+    def test_r11_arbitration_blocked_wins(self) -> None:
+        body, headers = build_response(
+            mode="DRAFT",
+            status="TRUNCATED",
+            trace_id="tr",
+            text="ok [TRUNCATED]",
+            citations=[{"source": "a"}],
+            block_reasons=["SYNTAX"],
+            block_subtype="BAD_REQUEST",
+        )
+        self.assertEqual(body["status"], "BLOCKED")
+        self.assertEqual(body["data"]["text"], "")
+        self.assertNotIn("X-Termination-Reason", headers)
+
+    def test_r2b_dropped_list_header(self) -> None:
+        _, headers = build_response(
+            mode="DRAFT",
+            status="BLOCKED",
+            trace_id="tr",
+            text="",
+            citations=[],
+            block_reasons=["CAPACITY", "SYNTAX", "POLICY"],
+            block_subtype="BAD_REQUEST",
+            retry_after=1,
+        )
+        self.assertEqual(headers["X-Block-Reasons-Dropped-List"], "CAPACITY")
 
     def test_blocked_includes_subtype_header(self) -> None:
         body, headers = build_response(
@@ -78,6 +131,17 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(body["data"]["text"], "")
         self.assertEqual(body["data"]["citations"], [])
         self.assertEqual(headers["X-Block-Subtype"], "BAD_REQUEST")
+
+    def test_citations_element_minimum_structure(self) -> None:
+        with self.assertRaises(ValueError):
+            build_response(
+                mode="DRAFT",
+                status="OK",
+                trace_id="tr",
+                text="ok",
+                citations=[{"title": "x"}],
+                block_reasons=[],
+            )
 
     def test_normalized_text_7_steps(self) -> None:
         raw = "\ufeffＡ\t\n\r\u0007  B"
